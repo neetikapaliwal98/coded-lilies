@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>coded lilies 🌷</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #030207; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #name {
+    position: fixed; left: 0; right: 0; bottom: 1.6vh; text-align: center; pointer-events: none;
+    font: italic 600 clamp(22px, 4.2vmin, 46px) "Segoe Script", "Snell Roundhand", cursive;
+    color: #ffeef4; text-shadow: 0 0 14px #ff8fbd;
+  }
+  #hint {
+    position: fixed; top: 12px; left: 0; right: 0; text-align: center; pointer-events: none;
+    font: 13px ui-monospace, Consolas, monospace; color: #b9a9c9; transition: opacity 1s;
+  }
+  #hint.hide { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="name"></div>
+<div id="hint">R bloom again · P colour · F full screen · space pause · H hide text</div>
+<script>
+/* coded lilies 🌷  made by @nikkilogsoff (MIT) */
+"use strict";
+const TAU = Math.PI * 2;
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+// ---------- helpers ----------
+let seed = 1;
+const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+const between = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const mix = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k);
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const unit = (a) => mul(a, 1 / (Math.hypot(...a) || 1));
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+const LIGHT = unit([-0.3, 0.5, 0.8]);
+
+// ---------- colours ----------
+const PALETTES = [
+  { name: "blush moon", throat: "#d9e58a", mid: "#e0407c", edge: "#ffd3e4", spot: "#690a35", rib: "#a81457", glow: "#ff9ec4" },
+  { name: "lavender",   throat: "#f3e39a", mid: "#7553d6", edge: "#e2d8ff", spot: "#3d2483", rib: "#6f52c9", glow: "#b7a2ff" },
+  { name: "sunset",     throat: "#ffe36b", mid: "#f25a1d", edge: "#ffd09a", spot: "#8c1f16", rib: "#e2452a", glow: "#ffab6b" },
+];
+let palette = 0;
+
+// ---------- point buffers ----------
+// each vertex: open position, closed position, colour, (flower start, born, random, size)
+let DUST, HALO, HAIR;
+function vertex(list, open, shut, col, start, born, size, normal = [0, 0, 0]) {
+  list.push(open[0], open[1], open[2], shut[0], shut[1], shut[2], col[0], col[1], col[2], start, born, rand(), size,
+    normal[0], normal[1], normal[2]);
+}
+const shade = (normal, extra = 1) => (0.5 + 0.6 * Math.abs(dot(normal, LIGHT))) * extra * between(0.86, 1.16);
+const tone = (c, k) => c.map((v) => Math.min(1, v * k));
+
+// local axes of a flower that faces along `axis`
+function facing(centre, axis) {
+  const z = unit(axis);
+  const x = unit(cross(Math.abs(z[1]) > 0.95 ? [1, 0, 0] : [0, 1, 0], z));
+  const y = cross(z, x);
+  return {
+    dir: (p) => add(add(mul(x, p[0]), mul(y, p[1])), mul(z, p[2])),
+    at(p) { return add(centre, this.dir(p)); },
+  };
+}
+
+// a petal is a curved spine with a cupped cross-section
+function spine(length, from, to, power) {
+  const N = 64, pts = [];
+  let r = 0.02 * length, z = 0;
+  for (let i = 0; i <= N; i++) {
+    const phi = from + (to - from) * Math.pow(i / N, power);
+    pts.push([r, z, phi]);
+    r += (Math.sin(phi) * length) / N;
+    z += (Math.cos(phi) * length) / N;
+  }
+  return (u) => {
+    const f = clamp(u) * N, i = Math.min(N - 1, Math.floor(f)), k = f - i;
+    return pts[i].map((v, j) => v + (pts[i + 1][j] - v) * k);
+  };
+}
+function petalShape({ length, width, az, open, shut, twist, ruffle, phase }) {
+  const a = spine(length, open[0], open[1], 1.7);
+  const b = spine(length, shut[0], shut[1], 1.4);
+  const half = (u) => width * Math.pow(Math.sin(Math.PI * Math.pow(clamp(u), 0.72)), 0.85);
+  const ca = Math.cos(az), sa = Math.sin(az);
+  function surface(path, u, v, spread, wave) {
+    const [r, z, phi] = path(u);
+    const w = half(u) * spread;
+    const lift = w * (0.5 * v * v - 0.16 * Math.exp(-v * v / 0.015)
+      + wave * ruffle * (Math.sin(u * 17 + phase + v * 2) * v * v + 0.45 * Math.sin(u * 37 - phase - v * 3) * Math.abs(v * v * v)) * smooth(0.15, 0.65, u)
+      - 0.07 * Math.exp(-((Math.abs(v) - 0.45) ** 2) / 0.01));
+    const side = v * w + twist * u * u * length * 0.2 * wave;
+    const nr = -Math.cos(phi), nz = Math.sin(phi);
+    const radial = r + nr * lift;
+    return [ca * radial - sa * side, sa * radial + ca * side, z + nz * lift];
+  }
+  return {
+    half,
+    open: (u, v) => surface(a, u, v, 1, 1),
+    shut: (u, v) => surface(b, u, v, 0.8, 0.15),
+  };
+}
+
+function lily(centre, axis, size, start, pal, spin) {
+  const frame = facing(centre, axis);
+  for (let layer = 0; layer < 2; layer++)
+    for (let i = 0; i < 3; i++) {
+      const inner = layer === 1;
+      const shape = petalShape({
+        length: size * between(0.86, 1.1), width: size * (inner ? 0.25 : 0.175),
+        az: spin + (i * TAU) / 3 + (inner ? TAU / 6 : 0) + between(-0.1, 0.1),
+        open: [between(0.66, 0.92) - (inner ? 0.1 : 0), between(2.1, 3.0)],
+        shut: [inner ? 0.2 : 0.3, -0.42], twist: between(-1.7, 1.7), ruffle: between(0.24, 0.38), phase: between(0, TAU),
+      });
+      const spots = Array.from({ length: inner ? 55 : 24 }, () => [between(0.14, 0.66), between(-0.65, 0.65), between(0.006, 0.016)]);
+      const lift = inner ? 0.012 * size : 0;
+      const place = (p) => frame.at([p[0], p[1], p[2] + lift]);
+      const normalAt = (u, v) => unit(frame.dir(cross(
+        sub(shape.open(u + 0.01, v), shape.open(u, v)), sub(shape.open(u, v + 0.02), shape.open(u, v)))));
+      const colourAt = (u, v) => {
+        const av = Math.abs(v), w = shape.half(u);
+        let c = mix(pal.mid, pal.edge, Math.max(smooth(0.45, 0.98, av), smooth(0.72, 1, u)));
+        c = mix(c, pal.rib, (1 - smooth(0.02, 0.16, av)) * smooth(0.15, 0.4, u) * (1 - smooth(0.7, 0.95, u)));
+        c = mix(c, pal.throat, (1 - smooth(0.1, 0.46, u)) * (1 - smooth(0.2, 0.8, av) * 0.6));
+        for (const [su, sv, r] of spots)
+          if (((u - su) * size) ** 2 * 0.6 + ((v - sv) * w) ** 2 < (r * size) ** 2) return pal.spot;
+        return c;
+      };
+      const born = (u) => start + u * 1.3 + rand() * 0.25;
+      for (let n = 0; n < (inner ? 17000 : 13000); n++) {
+        const u = Math.pow(rand(), 0.82), v = between(-1, 1);
+        const vein = 1 + 0.11 * Math.sin(v * 31 + Math.sin(u * 6) * 1.5);
+        const hollow = 0.5 + 0.5 * smooth(0.02, 0.55, u);          // shadow deep in the throat
+        const k = vein * hollow * between(0.88, 1.12) * (rand() < 0.02 ? 1.45 : 1) * (inner ? 1 : 0.86);
+        vertex(DUST, place(shape.open(u, v)), place(shape.shut(u, v)), tone(colourAt(u, v), k), start, born(u),
+          between(0.85, 1.25), normalAt(u, v));
+      }
+      for (let n = 0; n < 520; n++) {
+        const u = between(0.12, 1), v = (rand() < 0.5 ? -1 : 1) * between(0.93, 1.02);
+        const o = place(shape.open(u, v)), s = place(shape.shut(u, v));
+        const out = mul(unit(sub(shape.open(u, v), shape.open(u, v * 0.8))), size * between(0.02, 0.07));
+        const jitter = [between(-.012, .012), between(-.012, .012), between(-.012, .012)];
+        const fray = add(frame.dir(out), jitter);
+        vertex(HAIR, o, s, pal.edge, start, born(u), 1);
+        vertex(HAIR, add(o, fray), add(s, fray), pal.glow, start, born(u), 1);
+        if (n % 2 === 0) vertex(HALO, o, s, pal.glow, start, born(u), between(6, 11));
+      }
+    }
+  // stamens with pollen
+  for (let i = 0; i < 6; i++) {
+    const az = spin + (i * TAU) / 6 + between(-0.2, 0.2), len = size * between(0.6, 0.78), flare = between(0.3, 0.48);
+    const at = (t, spread, reach) => frame.at([Math.cos(az) * spread * len * t * t, Math.sin(az) * spread * len * t * t, reach * len * t]);
+    for (let n = 0; n < 420; n++) {
+      const t = rand(), j = () => between(-0.006, 0.006) * size;
+      const d = [j(), j(), j()];
+      vertex(DUST, add(at(t, flare, 0.95), d), add(at(t, 0.05, 0.6), d), tone(mix(rgb("#8fbf4e"), rgb("#fff0a8"), t), between(.8, 1.1)), start, start + 1.1 + t * 0.6, 0.9);
+    }
+    for (let n = 0; n < 300; n++) {
+      const d = mul(unit([between(-1, 1), between(-1, 1), between(-1, 1)]), size * 0.032 * Math.cbrt(rand()));
+      d[0] *= 1.6;
+      vertex(DUST, add(at(1, flare, 0.95), d), add(at(1, 0.05, 0.6), d), tone(rgb(i % 2 ? "#ffb53d" : "#e8742a"), between(.75, 1.25)), start, start + 1.8, 1.1);
+    }
+  }
+}
+
+function bud(centre, axis, length, start, pal) {
+  const frame = facing(centre, axis);
+  for (let n = 0; n < 7000; n++) {
+    const s = rand(), th = between(0, TAU), rib = Math.cos(3 * th);
+    const r = 0.15 * length * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.7)), 0.8) * (1 + 0.09 * rib);
+    const p = frame.at([r * Math.cos(th), r * Math.sin(th), s * length]);
+    let c = mix(rgb("#4f8a3a"), mix(pal.mid, pal.edge, s * 0.5), smooth(0.2, 0.7, s));
+    if (rib < -0.7) c = mix(c, pal.rib, 0.5);
+    const k = shade(unit(frame.dir([Math.cos(th), Math.sin(th), 0.2])));
+    vertex(DUST, p, p, tone(c, between(0.9, 1.1)), start, start + s, 1, unit(frame.dir([Math.cos(th), Math.sin(th), 0.2])));
+    if (n % 16 === 0) vertex(HALO, p, p, pal.glow, start, start + s, 6);
+  }
+}
+
+const bezier = (a, c, b, t) => add(add(mul(a, (1 - t) ** 2), mul(c, 2 * t * (1 - t))), mul(b, t * t));
+const TIE = [0, -1.42, 0];
+
+function stem(head, control, foot) {
+  for (const [a, c, b, from, span] of [[foot, mul(add(foot, TIE), 0.5), TIE, 0, 0.3], [TIE, control, head, 0.3, 1]]) {
+    for (let n = 0; n < (from ? 4200 : 1200); n++) {
+      const t = rand(), th = between(0, TAU), r = 0.022;
+      const off = [Math.cos(th) * r, 0, Math.sin(th) * r];
+      const p = add(bezier(a, c, b, t), off);
+      const col = tone(mix(rgb("#2f6a30"), rgb("#7fb558"), rand() * 0.6), between(0.85, 1.1));
+      vertex(DUST, p, p, col, -9, from + t * span, 1, unit(off));
+    }
+  }
+}
+
+function leaf(foot, control, tip, width, start) {
+  for (let n = 0; n < 9000; n++) {
+    const u = rand(), v = between(-1, 1);
+    const p = bezier(foot, control, tip, u);
+    const tangent = unit(sub(bezier(foot, control, tip, Math.min(1, u + 0.02)), bezier(foot, control, tip, u - 0.02)));
+    const across = unit(cross(tangent, [0.25, 0, 1]));
+    const w = width * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.8);
+    const q = add(add(p, mul(across, v * w)), [0, 0, v * v * w * 0.8 + Math.sin(u * 7 + start * 9) * 0.06 * u]);
+    let c = mix(rgb("#14391f"), rgb("#4f9950"), Math.abs(v) * 0.6 + rand() * 0.3);
+    if (Math.abs(v) < 0.07) c = rgb("#8fc46a");
+    const normal = unit(add(cross(across, tangent), mul(across, -v * 1.2)));
+    vertex(DUST, q, q, tone(c, between(0.85, 1.12)), -9, start + u * 0.9, 1, normal);
+    if (Math.abs(v) > 0.95 && n % 2) vertex(HALO, q, q, rgb("#5fbf6a"), -9, start + u * 0.9, 5);
+  }
+}
+
+function ribbon(colour) {
+  const strand = (a, c, b, thick, born) => {
+    for (let n = 0; n < 2600; n++) {
+      const t = rand();
+      const p = add(bezier(a, c, b, t), [between(-thick, thick) * 0.4, between(-thick, thick), between(-thick, thick) * 0.4]);
+      vertex(DUST, p, p, tone(colour, between(0.75, 1.2)), -9, born + t * 0.5, 1);
+      if (n % 14 === 0) vertex(HALO, p, p, colour, -9, born + t * 0.5, 7);
+    }
+  };
+  const z = 0.16, [x, y] = TIE;
+  for (const s of [-1, 1]) {
+    strand([x, y, z], [x + s * 0.62, y + 0.34, z], [x + s * 0.46, y - 0.02, z], 0.025, 1.4);
+    strand([x + s * 0.46, y - 0.02, z], [x + s * 0.4, y - 0.2, z], [x, y, z], 0.025, 1.8);
+    strand([x, y, z], [x + s * 0.1, y - 0.36, z], [x + s * 0.34, y - 0.78, z], 0.025, 2.0);
+  }
+  for (let n = 0; n < 2200; n++) {
+    const p = [x + between(-0.19, 0.19), y + between(-0.055, 0.055), z + between(-0.04, 0.08)];
+    vertex(DUST, p, p, tone(colour, between(0.8, 1.25)), -9, 1.3 + rand() * 0.4, 1.1);
+  }
+}
+
+// ---------- the bunch ----------
+function compose() {
+  seed = 4242;
+  DUST = []; HALO = []; HAIR = [];
+  const p = PALETTES[palette];
+  const pal = Object.fromEntries(["throat", "mid", "edge", "spot", "rib", "glow"].map((k) => [k, rgb(p[k])]));
+
+  const flowers = [   // centre, facing, size, bloom starts at, turn
+    { c: [-0.3, 1.3, -0.2],   a: [-0.45, 0.68, 0.55],  s: 0.98, t: 0.3, r: 0.5 },
+    { c: [-1.0, 0.18, -0.6],  a: [-0.88, -0.05, 0.45], s: 0.92, t: 0.7, r: 1.4 },
+    { c: [0.9, 0.78, -0.35],  a: [0.9, 0.3, 0.3],      s: 0.98, t: 1.0, r: 0.1 },
+    { c: [-0.08, 0.14, 0.8],  a: [-0.12, 0.1, 0.99],   s: 1.1,  t: 1.4, r: 2.3 },
+    { c: [0.76, -0.58, 0.25], a: [0.55, -0.6, 0.58],   s: 0.86, t: 1.8, r: 0.9 },
+  ];
+  const foot = (i) => [(i - 3) * 0.11 + between(-0.03, 0.03), -2.25 - between(0, 0.15), 0];
+  flowers.forEach((f, i) => {
+    stem(add(f.c, mul(unit(f.a), -0.04)), add(f.c, add(mul(unit(f.a), -0.75), [0, -0.3, 0])), foot(i));
+    lily(f.c, f.a, f.s, f.t, pal, f.r);
+  });
+  [[[-1.12, 1.16, -0.45], [-0.55, 0.8, 0.15], 0.62], [[0.38, 1.68, -0.5], [0.25, 0.95, 0.2], 0.6]].forEach(([c, a, len], i) => {
+    stem(c, add(c, [-a[0] * 0.8, -0.9, 0]), foot(5 + i));
+    bud(c, a, len, 1.6 + i * 0.3, pal);
+  });
+  leaf(TIE, [-0.5, 0.0, -0.3], [-1.62, -0.12, -0.1], 0.13, 0.6);
+  leaf(TIE, [0.55, -0.1, -0.3], [1.66, -0.3, -0.1], 0.13, 0.7);
+  leaf(TIE, [-0.25, 0.6, -0.55], [-1.35, 1.2, -0.45], 0.14, 0.8);
+  leaf(TIE, [0.3, 0.7, -0.55], [1.38, 1.22, -0.45], 0.14, 0.9);
+  leaf(TIE, [-0.55, -0.5, 0.1], [-1.05, -0.95, 0.3], 0.1, 0.9);
+  ribbon(mix(pal.rib, pal.mid, 0.35));
+  const TRAIL = [];
+  for (let i = 0; i < 7; i++) {
+    const orbit = [between(1.35, 2.0), between(0, TAU), between(-0.8, 1.5)];
+    const colour = mix(pal.glow, [1, 0.97, 0.92], rand() * 0.6);
+    for (let n = 0; n < 420; n++) {
+      const tail = n / 420;
+      vertex(TRAIL, orbit, [tail, between(-1, 1), between(-1, 1)], colour, -20, 2.5 + i * 0.3, (1 - tail) * between(1.6, 2.6));
+    }
+  }
+  return { dust: upload(DUST), halo: upload(HALO), hair: upload(HAIR), trail: upload(TRAIL) };
+}
+
+// ---------- shaders ----------
+const VERTEX = `
+attribute vec3 aOpen, aShut, aCol, aNorm;
+attribute vec4 aInfo;                    // flower start, born, random, size
+uniform mat3 uR;
+uniform float uTime, uScale, uAspect, uPoint, uAlpha, uBias;
+varying vec4 vColor;
+void main() {
+  float s = aInfo.z;
+  float age = uTime - aInfo.y;
+  vec3 p, colour = aCol;
+  float alpha = uAlpha;
+  float fresh = 0.0;
+  if (aInfo.x < -15.0) {
+    // a light trail: aOpen is (radius, phase, height), aShut is (tail, jitter, jitter)
+    float tail = aShut.x;
+    float a = aOpen.y + uTime * (0.22 + 0.05 * aOpen.x) - tail * 1.5;
+    p = vec3(cos(a) * aOpen.x, aOpen.z + sin(a * 2.0 + aOpen.y) * 0.22, sin(a) * aOpen.x * 0.8);
+    p.yz += aShut.yz * 0.02 * (0.3 + tail * 3.0);
+    alpha *= (1.0 - tail) * smoothstep(0.0, 1.5, age);
+  } else {
+    float open = smoothstep(aInfo.x + 0.9, aInfo.x + 5.4, uTime);
+    p = mix(aShut, aOpen, open);
+    // slow, deep breathing: nearby points move together, so petals ripple like silk
+    float high = clamp((p.y + 1.42) * 0.7, 0.0, 1.3);
+    p += 0.034 * high * vec3(
+      sin(p.y * 2.3 + uTime * 0.8) + 0.6 * sin(p.z * 3.4 + uTime * 0.53),
+      sin(p.x * 2.6 + uTime * 0.67 + 1.7) + 0.6 * sin(p.z * 2.9 - uTime * 0.49),
+      sin(p.x * 3.1 + p.y * 1.4 + uTime * 0.61));
+    p += 0.003 * vec3(sin(uTime * 2.1 + s * 80.0), cos(uTime * 2.6 + s * 60.0), sin(uTime * 1.8 + s * 40.0));
+    fresh = 1.0 - clamp(age / 0.6, 0.0, 1.0);
+    p += fresh * 0.12 * vec3(sin(s * 91.0 + uTime), cos(s * 57.0 + uTime), sin(s * 33.0));
+  }
+  vec3 q = uR * p;
+  float size = uPoint * aInfo.w;
+  if (dot(aNorm, aNorm) > 0.0) {          // light that stays put while the flowers turn
+    vec3 n = normalize(uR * aNorm);
+    float inside = n.z > 0.0 ? 1.0 : 0.72;
+    if (n.z < 0.0) n = -n;
+    vec3 light = normalize(vec3(-0.45, 0.6, 0.66));
+    float diffuse = max(dot(n, light), 0.0);
+    float shine = pow(max(reflect(-light, n).z, 0.0), 14.0);
+    float rim = pow(1.0 - n.z, 3.0);
+    colour = colour * (0.3 + 0.95 * diffuse) * inside + vec3(1.0, 0.9, 0.93) * shine * 0.2 + aCol * rim * 0.45;
+  }
+  colour *= mix(0.5, 1.12, smoothstep(-1.5, 1.1, q.z));     // the far side falls into shadow
+  float w = 7.0 - q.z;
+  gl_Position = vec4(q.x * uScale * 7.0 / uAspect, (q.y + 0.06) * uScale * 7.0, (-q.z * 0.12 - uBias) * w, w);
+  gl_PointSize = age < 0.0 ? 0.0 : size * 7.0 / w;
+  vColor = vec4(mix(colour, vec3(1.0, 0.96, 0.86), fresh * 0.55), age < 0.0 ? 0.0 : alpha);
+}`;
+const FRAGMENT = `
+precision mediump float;
+uniform float uSoft;
+varying vec4 vColor;
+void main() {
+  if (vColor.a <= 0.0) discard;
+  float a = vColor.a;
+  if (uSoft > 0.5) {                     // round, soft-edged point for the glow
+    float d = length(gl_PointCoord - 0.5) * 2.0;
+    a *= max(0.0, 1.0 - d) * max(0.0, 1.0 - d);
+  }
+  gl_FragColor = vec4(vColor.rgb, a);
+}`;
+function shader(type, source) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, source);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const program = gl.createProgram();
+gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX));
+gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT));
+gl.linkProgram(program);
+gl.useProgram(program);
+const ATTR = [["aOpen", 3, 0], ["aShut", 3, 3], ["aCol", 3, 6], ["aInfo", 4, 9], ["aNorm", 3, 13]].map(([n, size, at]) => [gl.getAttribLocation(program, n), size, at]);
+const U = Object.fromEntries(["uR", "uTime", "uScale", "uAspect", "uPoint", "uAlpha", "uBias", "uSoft"].map((n) => [n, gl.getUniformLocation(program, n)]));
+
+function upload(list) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(list), gl.STATIC_DRAW);
+  return { buffer, count: list.length / 16 };
+}
+function bind(mesh) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+  for (const [loc, size, at] of ATTR) {
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 64, at * 4);
+  }
+}
+
+// ---------- loop ----------
+let scene = compose();
+const motes = { buffer: gl.createBuffer(), count: 260 };
+let time = 0, last = performance.now(), paused = false;
+const look = { x: 0, y: 0, tx: 0, ty: 0 };
+
+function resize() {
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * ratio);
+  canvas.height = Math.round(innerHeight * ratio);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", resize);
+resize();
+
+function render() {
+  look.x += (look.tx - look.x) * 0.05;
+  look.y += (look.ty - look.y) * 0.05;
+  const yaw = Math.sin(time * 0.33) * 0.55 + look.x * 0.5, pitch = Math.sin(time * 0.24 + 1) * 0.1 + look.y * 0.22;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(pitch), sx = Math.sin(pitch);
+  const aspect = canvas.width / canvas.height;
+  const scale = Math.min(0.34, aspect * 0.52) * (1 + 0.05 * Math.sin(time * 0.21));
+  const point = Math.max(1.4, (canvas.height * scale) / 135);
+
+  gl.clearColor(0.012, 0.008, 0.028, 1);
+  gl.depthMask(true);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix3fv(U.uR, false, [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy]);
+  gl.uniform1f(U.uTime, time);
+  gl.uniform1f(U.uScale, scale);
+  gl.uniform1f(U.uAspect, aspect);
+  const pass = (mesh, mode, alpha, size, soft, bias) => {
+    gl.uniform1f(U.uAlpha, alpha);
+    gl.uniform1f(U.uPoint, size);
+    gl.uniform1f(U.uSoft, soft);
+    gl.uniform1f(U.uBias, bias);
+    bind(mesh);
+    gl.drawArrays(mode, 0, mesh.count);
+  };
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  pass(scene.dust, gl.POINTS, 1, point, 0, 0);
+
+  gl.enable(gl.BLEND);
+  gl.depthMask(false);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);                 // additive light
+  pass(scene.hair, gl.LINES, 0.17, 1, 0, 0.003);
+  pass(scene.halo, gl.POINTS, 0.016, point * 1.6, 1, 0.004);
+  pass(scene.trail, gl.POINTS, 0.2, point * 2.2, 1, 0);
+  gl.disable(gl.DEPTH_TEST);
+  // fireflies, drawn twice one screen apart so they wrap around
+  const rise = (time * 0.12) % 5;
+  for (const shift of [rise, rise - 5]) {
+    gl.uniformMatrix3fv(U.uR, false, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    pass(motesShifted(shift), gl.POINTS, 0.55, point * 0.55, 1, 0);
+  }
+}
+// only 260 fireflies, so their positions are simply rebuilt each frame
+let moteData;
+function motesShifted(shift) {
+  if (!moteData) {
+    seed = 99;
+    moteData = [];
+    for (let i = 0; i < motes.count; i++) moteData.push([between(-3.6, 3.6), between(-2.6, 2.4), rand() < 0.05 ? between(14, 26) : between(2, 7), rand()]);
+  }
+  const glow = mix(rgb(PALETTES[palette].glow), [1, 1, 0.85], 0.4);
+  const list = [];
+  for (const [x, y, size, s] of moteData) {
+    const p = [x + Math.sin(time * 0.6 + s * 30) * 0.12, y + shift, 0];
+    list.push(...p, ...p, ...glow, -9, -99, s, size * (0.6 + 0.4 * Math.sin(time * 2 + s * 50)), 0, 0, 0);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, motes.buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(list), gl.DYNAMIC_DRAW);
+  return motes;
+}
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!paused) { time += dt; render(); }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------- controls ----------
+const to = (new URLSearchParams(location.search).get("to") || "").trim().slice(0, 24);
+document.getElementById("name").textContent = to ? "for " + to : "";
+const hint = document.getElementById("hint");
+setTimeout(() => hint.classList.add("hide"), 3500);
+
+addEventListener("pointermove", (e) => { look.tx = (e.clientX / innerWidth) * 2 - 1; look.ty = (e.clientY / innerHeight) * 2 - 1; });
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === "r") { time = 0; paused = false; }
+  else if (k === "p") { palette = (palette + 1) % PALETTES.length; for (const m of Object.values(scene)) gl.deleteBuffer(m.buffer); scene = compose(); render(); }
+  else if (k === " ") { paused = !paused; e.preventDefault(); }
+  else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (k === "h") { document.getElementById("name").hidden = !document.getElementById("name").hidden; hint.classList.add("hide"); }
+});
+
+// handy for screenshots: lilies.seek(5) freezes at 5 seconds
+window.lilies = { seek(t) { paused = true; time = t; render(); } };
+</script>
+</body>
+</html>
